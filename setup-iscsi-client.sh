@@ -81,7 +81,7 @@ setup_client() {
   if [[ $NEED_DVD == yes ]]; then
     for d in $($VIRSH list --name); do
       for src in lease agent arp; do
-        if $VIRSH domifaddr "$d" --source "$src" 2>/dev/null | grep -qF " $CIP/"; then VM=$d; break 2; fi
+        if $VIRSH domifaddr "$d" --source "$src" 2>/dev/null | grep -F " $CIP/" >/dev/null; then VM=$d; break 2; fi
       done
     done
     [[ -n $VM ]] || die "客户端 $CIP 没有软件源，且找不到对应虚拟机来挂载 DVD"
@@ -95,7 +95,7 @@ setup_client() {
     fi
     [[ -f $ISO ]] || die "DVD 不存在: $ISO（可在配置文件中设置 DVD_ISO）"
     local CDROM
-    CDROM=$($VIRSH domblklist "$VM" --details | awk '$2=="cdrom"{print $3; exit}')
+    CDROM=$($VIRSH domblklist "$VM" --details | awk '!f && $2=="cdrom"{print $3; f=1}')
     [[ -n $CDROM ]] || die "虚拟机 $VM 没有光驱，无法挂载 DVD"
     log "  $VM 光驱 $CDROM 换成 $(basename "$ISO") 作为本地源"
     $VIRSH change-media "$VM" "$CDROM" "$ISO" --update --live --config >/dev/null

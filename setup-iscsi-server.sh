@@ -74,7 +74,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "root@$IP")
 if [[ -z $VM ]]; then
   for d in $($VIRSH list --name); do
     for src in lease agent arp; do
-      if $VIRSH domifaddr "$d" --source "$src" 2>/dev/null | grep -qF " $IP/"; then VM=$d; break 2; fi
+      if $VIRSH domifaddr "$d" --source "$src" 2>/dev/null | grep -F " $IP/" >/dev/null; then VM=$d; break 2; fi
     done
   done
   [[ -n $VM ]] || die "找不到 IP 为 $IP 的运行中虚拟机，请在配置文件中设置 VM_NAME"
@@ -105,7 +105,7 @@ if [[ $NEED_DVD == yes ]]; then
     esac
   fi
   [[ -f $ISO ]] || die "DVD 不存在: $ISO（可在配置文件中设置 DVD_ISO）"
-  CDROM=$($VIRSH domblklist "$VM" --details | awk '$2=="cdrom"{print $3; exit}')
+  CDROM=$($VIRSH domblklist "$VM" --details | awk '!f && $2=="cdrom"{print $3; f=1}')
   [[ -n $CDROM ]] || die "虚拟机 $VM 没有光驱，无法挂载 DVD；请先关机添加光驱或配置网络源"
   log "光驱 $CDROM 换成 $(basename "$ISO") 作为本地源"
   $VIRSH change-media "$VM" "$CDROM" "$ISO" --update --live --config >/dev/null
@@ -113,7 +113,7 @@ if [[ $NEED_DVD == yes ]]; then
 fi
 
 # ---------- 5. 添加共享数据盘 ----------
-DISK_DIR=$(dirname "$($VIRSH domblklist "$VM" --details | awk '$2=="disk"{print $4; exit}')")
+DISK_DIR=$(dirname "$($VIRSH domblklist "$VM" --details | awk '!f && $2=="disk"{print $4; f=1}')")
 DISK="$DISK_DIR/${VM}-iscsi01.qcow2"
 [[ -e $DISK ]] && die "磁盘文件已存在: $DISK"
 used=$($VIRSH domblklist "$VM" | awk '{print $1}')
