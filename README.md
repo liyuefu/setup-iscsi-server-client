@@ -10,6 +10,20 @@
 - 能免密 SSH 到服务器和客户端的 root：`ssh-copy-id root@<IP>`
 - 虚拟机没有软件源时，需要宿主机上有对应版本的安装 DVD（默认在 `/work/software/linuxiso`），脚本会把它换进虚拟机光驱作为本地源
 
+## 0. 创建虚拟机（可选）
+
+`create-vm.sh` 基于 qcow2 KVM 模板（RHEL / Oracle Linux）+ cloud-init 快速创建虚拟机，可用来准备存储服务器和客户端节点。
+
+```bash
+vi vm.conf                                      # 模板路径、规格、账号、网络
+sudo ./create-vm.sh -c vm.conf                  # 按配置创建
+sudo ./create-vm.sh -c vm.conf -n node2         # 同一配置再建一台，只换名字
+sudo ./create-vm.sh -c vm.conf -n node2 -i 192.168.122.52/24
+sudo ./create-vm.sh -c vm.conf -n node2 -d      # 删除虚拟机及其磁盘
+```
+
+创建后 `ssh-copy-id root@<IP>`，即可运行下面的脚本。
+
 ## 服务器端
 
 ```bash
