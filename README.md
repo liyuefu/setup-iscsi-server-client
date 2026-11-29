@@ -59,6 +59,31 @@ vi iscsi-client.conf                   # 设置 SERVER_IP、CLIENT_IPS
 
 脚本可重复执行，已登录的客户端只做检查。
 
+## 多路径（multipath）
+
+在客户端配置完成后，为服务器和客户端加第二条存储网络，配置 device-mapper-multipath：
+
+```bash
+vi iscsi-multipath.conf                # 设置 SERVER_IP、CLIENT_IPS、MPATH_ALIASES 等
+./setup-iscsi-multipath.sh -c iscsi-multipath.conf
+./setup-iscsi-multipath.sh -c iscsi-multipath.conf -i 192.168.122.127   # 只处理指定客户端
+```
+
+做的事情：
+
+1. 创建隔离的 libvirt 网络 `STORAGE_NET`（默认 `iscsi-net`，192.168.100.0/24），已存在则跳过
+2. 给服务器和每台客户端热插一块该网络的网卡，用 nmcli 配置：服务器为固定 IP `SERVER_IP2`，客户端为 DHCP
+3. 服务器添加第二个 portal `SERVER_IP2:3260`，并让 `target.service` 在 `network-online.target` 之后启动，确保开机时能绑定该 IP
+4. 客户端：
+   - 通过第二个 portal 登录，两条路径都设为开机自动登录
+   - 把路径故障超时 `replacement_timeout` 从 120 秒缩短为 15 秒
+   - 安装并启用 `device-mapper-multipath`
+   - 按 LUN 顺序用 WWID 起别名（`MPATH_ALIASES`，默认 `ocr1 ocr2 ocr3 data1`）。WWID 来自服务器，所以所有节点上的别名一致
+5. 校验每个 LUN 都有 2 条 active 路径
+6. 故障切换测试（`FAILOVER_TEST`）：断开服务器的存储网卡，确认客户端仍可读，恢复后确认路径回到 2 条
+
+配置多路径后，客户端请使用 `/dev/mapper/<别名>` 访问共享盘，不要再直接用 `/dev/sdX` 或 by-path 路径。查看状态：`multipath -ll`。
+
 ## 注意
 
 - 默认所有客户端共用一个 ACL（IQN），未启用 CHAP，仅适合实验环境
