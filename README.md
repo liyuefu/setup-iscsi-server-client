@@ -38,7 +38,7 @@ vi iscsi.conf                          # 设置 SERVER_IP、SHARE_SIZE 等
 2. 无软件源时挂载安装 DVD 作为本地源
 3. 新建 `SHARE_SIZE` 大小的 qcow2 盘并热插到虚拟机
 4. 建 LVM：`SMALL_LUNS` 指定的小 LUN（默认 3×1G，供 OCR/投票盘），剩余空间平均分成 `DATA_LUN_COUNT` 个数据 LUN
-5. targetcli：创建 target、LUN、ACL，portal 绑定 `SERVER_IP:3260`，`saveconfig`，开机自启；firewalld 运行时放行 3260
+5. targetcli：创建 target、LUN（以及 `CLIENT_IQNS` 指定的 ACL，默认不建），portal 绑定 `SERVER_IP:3260`，`saveconfig`，开机自启；firewalld 运行时放行 3260
 6. 在服务器本机做一次环回登录测试（`LOOPBACK_TEST`），测完清理
 
 ## 客户端
@@ -51,8 +51,8 @@ vi iscsi-client.conf                   # 设置 SERVER_IP、CLIENT_IPS
 
 做的事情（对 `CLIENT_IPS` 中的每台机器）：
 
-1. 从服务器读取 target IQN、ACL、LUN 数量（`TARGET_IQN` / `INITIATOR_IQN` 留空时自动使用唯一的那个）
-2. `INITIATOR_IQN` 不在服务器 ACL 中时自动添加（`ADD_ACL`）
+1. 从服务器读取 target IQN、ACL、LUN 数量（`TARGET_IQN` 留空时自动使用唯一的那个）
+2. 按主机名为每台客户端生成独立的 IQN（`<target 前缀>:<主机名>`），不在服务器 ACL 中时自动添加（`ADD_ACL`）；主机名重复或 IQN 正被别的客户端使用时退出
 3. 无软件源时挂载安装 DVD 作为本地源
 4. 安装 `iscsi-initiator-utils`，设置 InitiatorName，发现并登录，设置开机自动登录
 5. 校验 LUN 数量与服务器一致，并对每个 LUN 做只读测试（不写数据）
@@ -86,6 +86,7 @@ vi iscsi-multipath.conf                # 设置 SERVER_IP、CLIENT_IPS、MPATH_A
 
 ## 注意
 
-- 默认所有客户端共用一个 ACL（IQN），未启用 CHAP，仅适合实验环境
+- **每台客户端的 IQN 必须不同**。同名客户端会被服务器当成同一台，互相踢下线，日志里反复出现 `detected conn error (1020)`。旧版脚本默认共用 `...:client`，重新运行 `setup-iscsi-client.sh` 即可改为独立名称（共享盘需未在使用），之后在服务器上删除旧 ACL
+- 未启用 CHAP，仅适合实验环境
 - 客户端请使用 `/dev/disk/by-path/ip-<IP>:3260-iscsi-<IQN>-lun-N` 访问共享盘，`sdX` 盘符重启后可能变化
 - 多节点同时访问同一块盘需要集群感知的软件（ASM、GFS2、OCFS2 等），不要直接在上面建普通文件系统共用

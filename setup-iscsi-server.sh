@@ -90,7 +90,8 @@ log "系统: $OS_ID $OS_VER，主机名: $HOSTNAME_"
   && die "虚拟机里已存在 iSCSI target 配置，退出"
 
 TARGET_IQN="iqn.$(date +%Y-%m).local.${HOSTNAME_}:storage"
-[[ -n $ACLS ]] || ACLS="iqn.$(date +%Y-%m).local.${HOSTNAME_}:client"
+# 不建共用的客户端 ACL：每台客户端必须用不同的 IQN，由 setup-iscsi-client.sh 按主机名添加
+TEST_IQN="${TARGET_IQN%:*}:loopback-test"   # 环回测试专用，测完删除
 
 # ---------- 4. 软件源：没有可用源时挂载安装 DVD ----------
 NEED_DVD=no
@@ -194,9 +195,11 @@ REMOTE
 # ---------- 7. 环回登录测试 ----------
 if [[ $TEST == yes ]]; then
   log "环回登录测试 ..."
-  "${SSH[@]}" "bash -s -- $(rargs "$TARGET_IQN" "$IP" "${ACLS%% *}")" <<'REMOTE'
+  "${SSH[@]}" "bash -s -- $(rargs "$TARGET_IQN" "$IP" "$TEST_IQN")" <<'REMOTE'
 set -euo pipefail
 TARGET=$1 IP=$2 CLIENT=$3
+targetcli "/iscsi/$TARGET/tpg1/acls" create "$CLIENT" >/dev/null
+trap 'targetcli "/iscsi/$TARGET/tpg1/acls" delete "$CLIENT" >/dev/null; targetcli saveconfig >/dev/null' EXIT
 had_pkg=no; rpm -q iscsi-initiator-utils &>/dev/null && had_pkg=yes
 [[ -f /etc/iscsi/initiatorname.iscsi ]] && cp /etc/iscsi/initiatorname.iscsi /root/.initiatorname.bak
 PM=$(command -v dnf || command -v yum)
@@ -227,16 +230,17 @@ log "iSCSI 共享存储服务器搭建完成"
 cat <<EOF
   Target IQN : $TARGET_IQN
   Portal     : $IP:3260
-  ACL        : $ACLS
+  ACL        : ${ACLS:-无（由 setup-iscsi-client.sh 按主机名自动添加）}
   数据盘文件 : $DISK
 
-  客户端接入:
+  客户端接入（推荐，在宿主机上执行）:
+    ./setup-iscsi-client.sh -c iscsi-client.conf
+
+  手工接入（每台客户端的 IQN 必须不同）:
+    ssh root@$IP "targetcli /iscsi/$TARGET_IQN/tpg1/acls create ${TARGET_IQN%:*}:<主机名> && targetcli saveconfig"
     dnf -y install iscsi-initiator-utils
-    echo "InitiatorName=${ACLS%% *}" > /etc/iscsi/initiatorname.iscsi
+    echo "InitiatorName=${TARGET_IQN%:*}:<主机名>" > /etc/iscsi/initiatorname.iscsi
     systemctl restart iscsid
     iscsiadm -m discovery -t st -p $IP
     iscsiadm -m node -T $TARGET_IQN -p $IP --login
-
-  追加客户端:
-    ssh root@$IP "targetcli /iscsi/$TARGET_IQN/tpg1/acls create <客户端IQN> && targetcli saveconfig"
 EOF

@@ -57,24 +57,37 @@ mapfile -t SRV_ACLS < <(ssh_srv "ls $(rargs "$TPG/acls")")
 LUN_COUNT=$(ssh_srv "ls $(rargs "$TPG/lun") | wc -l")
 log "服务器 $SERVER_IP  target: $TARGET_IQN  LUN 数: $LUN_COUNT  ACL: ${SRV_ACLS[*]:-无}"
 
-# 客户端使用的 IQN：未指定时用服务器上唯一的 ACL（所有客户端共用）
-if [[ -z $INITIATOR_IQN ]]; then
-  (( ${#SRV_ACLS[@]} == 1 )) || die "服务器上有 ${#SRV_ACLS[@]} 个 ACL，请在配置文件中设置 INITIATOR_IQN"
-  INITIATOR_IQN=${SRV_ACLS[0]}
-fi
-if ! printf '%s\n' "${SRV_ACLS[@]}" | grep -qxF "$INITIATOR_IQN"; then
-  [[ $ADD_ACL == yes ]] || die "服务器 ACL 中没有 $INITIATOR_IQN（可设置 ADD_ACL=yes 自动添加）"
-  log "服务器添加 ACL: $INITIATOR_IQN"
-  ssh_srv "targetcli $(rargs "/iscsi/$TARGET_IQN/tpg1/acls") create $(rargs "$INITIATOR_IQN") >/dev/null && targetcli saveconfig >/dev/null"
-fi
+# 每台客户端必须用不同的 IQN：同名客户端会被服务器当成同一台，互相踢下线、反复重连
+read -ra IPS <<<"$CLIENT_IPS"
+[[ -z $INITIATOR_IQN || ${#IPS[@]} == 1 ]] || die "INITIATOR_IQN 只能在配置单台客户端时指定，多台请留空（按主机名自动生成）"
+
+# 确保服务器上有该 IQN 的 ACL；如果它正被另一台客户端使用则退出
+ensure_acl() {   # $1=IQN  $2=客户端当前的 InitiatorName
+  if ssh_srv "test -d $(rargs "$TPG/acls/$1")"; then
+    if [[ $1 != "$2" ]] && ! ssh_srv "grep -q '^No active iSCSI Session' $(rargs "$TPG/acls/$1/info")"; then
+      die "$1 正被另一台客户端使用，请检查主机名是否重复，或用 INITIATOR_IQN 指定其他名称"
+    fi
+  else
+    [[ $ADD_ACL == yes ]] || die "服务器 ACL 中没有 $1（可设置 ADD_ACL=yes 自动添加）"
+    log "服务器添加 ACL: $1"
+    ssh_srv "targetcli $(rargs "/iscsi/$TARGET_IQN/tpg1/acls") create $(rargs "$1") >/dev/null && targetcli saveconfig >/dev/null"
+  fi
+}
+declare -A USED_IQN=()
 
 # ---------- 3. 逐个配置客户端 ----------
 setup_client() {
-  local CIP=$1 VM="" OS_ID OS_VER HN NEED_DVD=no ISO=$DVD_ISO
+  local CIP=$1 VM="" OS_ID OS_VER HN NEED_DVD=no ISO=$DVD_ISO INIT CUR
   local SSHC=(ssh "${SSH_OPTS[@]}" "root@$CIP")
   "${SSHC[@]}" true 2>/dev/null || die "无法免密登录客户端 root@$CIP，请先执行: ssh-copy-id root@$CIP"
   read -r OS_ID OS_VER HN < <("${SSHC[@]}" '. /etc/os-release; echo "$ID $VERSION_ID $(hostname -s)"')
   log "客户端 $CIP ($HN, $OS_ID $OS_VER)"
+  INIT=${INITIATOR_IQN:-${TARGET_IQN%:*}:${HN,,}}
+  [[ -n $INITIATOR_IQN || ( -n $HN && $HN != localhost ) ]] || die "客户端 $CIP 的主机名是 ${HN:-空}，请先设置主机名或指定 INITIATOR_IQN"
+  [[ -z ${USED_IQN[$INIT]:-} ]] || die "$CIP 和 ${USED_IQN[$INIT]} 的主机名相同（$HN），会生成相同的 IQN，请先改主机名"
+  USED_IQN[$INIT]=$CIP
+  CUR=$("${SSHC[@]}" "sed -n 's/^InitiatorName=//p' /etc/iscsi/initiatorname.iscsi 2>/dev/null || true")
+  ensure_acl "$INIT" "$CUR"
 
   # 3.1 软件源：没有 iscsiadm 且没有可用源时，给虚拟机挂安装 DVD
   "${SSHC[@]}" 'rpm -q iscsi-initiator-utils &>/dev/null || dnf -q repolist 2>/dev/null | grep -q .' || NEED_DVD=yes
@@ -103,7 +116,7 @@ setup_client() {
   fi
 
   # 3.2 远程配置 initiator 并登录
-  "${SSHC[@]}" "bash -s -- $(rargs "$NEED_DVD" "$SERVER_IP" "$TARGET_IQN" "$INITIATOR_IQN" "$AUTO_LOGIN" "$LUN_COUNT")" <<'REMOTE'
+  "${SSHC[@]}" "bash -s -- $(rargs "$NEED_DVD" "$SERVER_IP" "$TARGET_IQN" "$INIT" "$AUTO_LOGIN" "$LUN_COUNT")" <<'REMOTE'
 set -euo pipefail
 NEED_DVD=$1 SRV=$2 TARGET=$3 INIT=$4 AUTO=$5 NLUN=$6
 say() { echo "    [$(hostname -s)] $*"; }
@@ -124,11 +137,26 @@ fi
 PM=$(command -v dnf || command -v yum)
 rpm -q iscsi-initiator-utils &>/dev/null || { $PM -y -q install iscsi-initiator-utils >/dev/null; say "已安装 iscsi-initiator-utils"; }
 
-# InitiatorName 改变时先登出已有会话，否则新名字不生效
+# InitiatorName 改变时先登出该 target 的全部会话（所有路径），否则新名字不生效
+RELOGIN=no
 CUR=$(sed -n 's/^InitiatorName=//p' /etc/iscsi/initiatorname.iscsi 2>/dev/null || true)
 if [[ $CUR != "$INIT" ]]; then
   if iscsiadm -m session 2>/dev/null | grep -qF "$TARGET"; then
-    iscsiadm -m node -T "$TARGET" -p "$SRV" --logout >/dev/null || true
+    maps=()     # 先检查全部共享盘，都没在使用才动手
+    for p in /dev/disk/by-path/ip-*-iscsi-"$TARGET"-lun-*; do
+      [[ -b $p ]] || continue
+      dev=$(readlink -f "$p"); mp=""
+      for h in /sys/block/"${dev#/dev/}"/holders/dm-*; do [[ -e $h ]] && mp=$(cat "$h/dm/name"); done
+      if [[ -n $mp ]]; then
+        [[ $(dmsetup info -c --noheadings -o open "$mp" | tr -d ' ') == 0 ]] || { echo "共享盘 $mp 正在使用，不能修改 InitiatorName" >&2; exit 1; }
+        [[ " ${maps[*]} " == *" $mp "* ]] || maps+=("$mp")
+      elif [[ -n $(lsblk -nro MOUNTPOINT "$dev" | tr -d '\n') ]] || { command -v fuser >/dev/null && fuser -s "$dev"; }; then
+        echo "共享盘 $dev 正在使用，不能修改 InitiatorName" >&2; exit 1
+      fi
+    done
+    for mp in "${maps[@]}"; do multipath -f "$mp"; done
+    iscsiadm -m node -T "$TARGET" --logout >/dev/null
+    RELOGIN=yes
   fi
   [[ -f /etc/iscsi/initiatorname.iscsi ]] && cp -n /etc/iscsi/initiatorname.iscsi /etc/iscsi/initiatorname.iscsi.orig
   echo "InitiatorName=$INIT" > /etc/iscsi/initiatorname.iscsi
@@ -136,6 +164,7 @@ if [[ $CUR != "$INIT" ]]; then
 fi
 systemctl enable iscsid >/dev/null 2>&1
 systemctl restart iscsid
+[[ $RELOGIN == no ]] || { iscsiadm -m node -T "$TARGET" --login >/dev/null; say "已用新名称重新登录全部路径"; }
 
 if iscsiadm -m session 2>/dev/null | grep -qF "$SRV:3260,1 $TARGET"; then
   say "已登录，跳过"
@@ -172,5 +201,5 @@ for ip in $CLIENT_IPS; do setup_client "$ip"; done
 echo
 log "iSCSI 客户端配置完成: $CLIENT_IPS"
 echo "  Target    : $TARGET_IQN @ $SERVER_IP:3260"
-echo "  Initiator : $INITIATOR_IQN"
+for q in "${!USED_IQN[@]}"; do echo "  Initiator : ${USED_IQN[$q]}  $q"; done
 echo "  请使用 /dev/disk/by-path/ 下的固定路径访问共享盘（sdX 盘符重启后可能变化）"
